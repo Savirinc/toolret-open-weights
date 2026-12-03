@@ -1,0 +1,908 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=4pt}
+\newcommand{\ndcg}{nDCG@10}
+
+\title{Tool Retrieval with Open-Weight Models as Released:\\
+A ToolRet Baseline, a Test--Train Overlap, and What Fine-Tuning Buys}
+\author{Arham Partap Jain\\
+Unfragile, a product of Fallibilism (Savir Platforms Private Limited)\\
+\texttt{arham@unfragile.ai}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+ToolRet is a public benchmark for retrieving the right tool for a task from a corpus of about 44 thousand tools.
+We run a four-stage retrieval pipeline on it (a dense embedder, BM25, reciprocal rank fusion and a cross-encoder
+reranker) using two open-weight models exactly as released, with no training.
+We report six settings: the question alone or with the benchmark's instruction, searched over all tools, within the
+tool's category, or within the question's source dataset.
+Over the three search pools in that order, the pipeline scores 41.96, 47.52 and 66.53 \ndcg{} with the question
+alone, and 55.33, 61.13 and 75.95 with the instruction.
+In five of the six settings this is above every score we could find reported; in the sixth, question plus instruction
+over all tools, systems fine-tuned on ToolRet's own training data report more.
+We then examine that training data. Of the 7,961 test questions, 768 appear word for word in the released training
+set, and 1,402 have an exact or near copy there.
+After removing these, we fine-tune the embedder and, separately, the reranker on the training set and evaluate on
+fixed slices, with paired bootstrap intervals over test questions.
+With the embedder fine-tuned, the full pipeline does not improve in any setting on the 32 source datasets the training
+data does not draw on (between $-1.6$ and $+0.04$ points; the interval is below zero in three settings and includes
+zero in three), although the embedder alone gains 8 to 16 points on the three it does draw on.
+With the reranker fine-tuned, the pipeline gains 0.8 to 2.9 points on those 32 datasets, with every interval above
+zero, and 1.7 to 8.9 points on the three.
+A single blended figure over the benchmark would mix the two.
+We release the candidate lists, reranker scores and scripts that recompute every table and interval against the
+benchmark's answer key.
+\end{abstract}
+
+\section{Introduction}
+
+Language-model agents choose among very large sets of tools \cite{qin2023tool,qu2024survey}: functions, web APIs,
+command-line programs, and servers that expose such things through a common protocol. Before an agent can call a tool
+it has to find it, and placing every tool in the prompt costs tokens and accuracy \cite{ragmcp}. ToolRet
+\cite{toolret} turned this step into a retrieval benchmark by gathering subsets drawn from existing tool-use datasets (35 in the public release) into one
+test with a shared corpus, and showed that strong general retrieval models score low on it.
+
+Since then, several groups have reported large gains on ToolRet by fine-tuning retrievers and rerankers on tool
+retrieval data \cite{toolde,magicselector,callbus}. This paper asks two plain questions.
+
+\begin{enumerate}
+\item How far does a standard retrieval pipeline go on ToolRet with open-weight models used exactly as released?
+\item When a model is fine-tuned on ToolRet's own training set, how much of the gain is on tools and question
+sources it has seen, and how much carries to the rest?
+\end{enumerate}
+
+The short answers are these. As released, the pipeline is above every reported score we found in five of six
+settings (Section~\ref{sec:zeroshot}). Fine-tuning moves the two models differently
+(Figure~\ref{fig:gain}): fine-tuning the embedder lifts the full pipeline only on the three source datasets its
+training data is drawn from, and fine-tuning the reranker lifts it on the other 32 as well, where the gain is, by
+point estimate, 1.6 to 5.7 times smaller.
+
+Our answers are specific to one pipeline, one fine-tuning recipe for each of two models, and one run of each. We state
+them with their limits.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_gain_by_slice.pdf}
+\caption{Change in the full pipeline's \ndcg{} when one model is fine-tuned on ToolRet's training set, against the
+pipeline with both models as released, on the de-duplicated test set. Bars are 95\% paired bootstrap intervals over
+test questions (Section~\ref{sec:trained}). Out of domain, the embedder's interval is never above zero and the
+reranker's always is.}
+\label{fig:gain}
+\end{figure}
+
+\paragraph{Contributions.}
+\begin{itemize}
+\item Scores for a released-weights pipeline in six ToolRet settings, each stage reported, with the averaging named
+(Section~\ref{sec:zeroshot}).
+\item A record of what has been reported on ToolRet, by setting and by whether the system was trained on the
+benchmark's data (Section~\ref{sec:reported}).
+\item A count of test questions that appear in the released training set, and a de-duplicated test set
+(Section~\ref{sec:overlap}).
+\item A fine-tuning study of the embedder and of the reranker, with the method fixed in writing before any score
+existed, reported separately for seen and unseen source datasets (Section~\ref{sec:trained}); and bootstrap
+intervals, computed afterwards, for every full-pipeline difference on those two slices
+(Appendix~\ref{sec:intervals}).
+\item Released candidate lists and reranker scores for every question, and a script that recomputes each figure
+(Section~\ref{sec:repro}).
+\end{itemize}
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Tool retrieval.} Work on tool learning treats the selection of a tool as one part of using it
+\cite{qin2023tool,qu2024survey}. ToolLLM built ToolBench over more than 16,000 web APIs and trained a neural
+retriever to recommend APIs for each instruction \cite{toolllm}; Gorilla paired a fine-tuned model with a document
+retriever \cite{gorilla}. Later work improves retrieval: COLT adds collaborative relationships among tools
+so that the retrieved set is complete \cite{colt}, Re-Invoke is an unsupervised method that needs no training
+\cite{reinvoke}, Tool2Vec builds tool embeddings from usage \cite{tool2vec}, ToolRerank reranks with different
+truncation for tools seen and unseen in training \cite{toolrerank}, and AnyTool builds a hierarchical API
+retriever into its agent \cite{anytool}. CRAFT retrieves from toolsets it creates \cite{craft}. A second line represents each tool as a
+token in the model \cite{toolkengpt}, which can remove the separate retrieval step \cite{toolgen}. ToolRet
+\cite{toolret} gathered existing tool-use datasets into one benchmark, and recent systems report gains on it after training on tool retrieval data
+\cite{toolde,magicselector,callbus,tooldreamer}. This paper proposes no new method. It measures a standard pipeline
+and asks where the gains of training land.
+
+\paragraph{Dense retrieval, hybrids and reranking.} Dual-encoder retrievers trained on question--passage pairs beat
+BM25 in domain \cite{dpr}, and cross-encoders that read the question and passage together rerank well
+\cite{nogueira2019}. Out of domain the picture changes: on BEIR, BM25 is a strong zero-shot baseline and dense
+models generalise less well than rerankers \cite{beir}; dense against lexical retrieval out of domain is examined
+further in \cite{ren2022,sciavolino2021,contriever}. Hybrids of lexical and dense retrieval can outperform strong
+alternatives \cite{luan2021}, also out of domain \cite{chen2022hybrid}, although reciprocal rank fusion is not the
+strongest way to combine them \cite{bruch2022}. In this run our results point the same way in a new domain:
+fine-tuning the embedder lifts the pipeline only in domain, the reranker's gain carries further, and equal-share rank
+fusion lowers the score when one retriever is much weaker. A
+replication of DPR found that the original under-reported its BM25 baseline \cite{ma2021}; that is one reason we
+report every stage and release every candidate list.
+
+\paragraph{Test--train overlap.} In open-domain question answering, a large share of test answers and questions
+have copies or near-duplicate paraphrases in the training sets, and models do much worse on the rest
+\cite{lewis2021}. The same has been measured for other language tasks \cite{elangovan2021}, for code
+\cite{allamanis2019} and for images \cite{barz2020}, and leakage is a named cause of results that do not reproduce
+\cite{kapoor2022}. Matching exact strings misses rephrased copies \cite{yang2023}, which is why we count near copies
+under two rules fixed in advance as well as exact ones. We are not aware of an earlier count for ToolRet.
+
+\paragraph{Instructions in retrieval.} Retrievers can be trained to take a task instruction with the query
+\cite{tart,instructor,promptriever}, and benchmarks test whether they follow it
+\cite{followir,instructir,infosearch}. In MAIR the instructions were written by annotators with the
+queries and their documents in view \cite{mair}, and ToolRet's were produced by a language model shown the target
+tools \cite{toolret}. That differs from text a model writes from the query alone \cite{hyde}. We found no earlier
+paper that treats an instruction written with sight of the answer as a caution for comparison; the point in
+Section~\ref{sec:setup} and the small test in Appendix~\ref{sec:instruction} are our own.
+
+\section{Benchmark and settings}
+\label{sec:setup}
+
+\paragraph{Data.} We use the public release: \texttt{mteb/ToolRetrieval} at revision \texttt{76d45e5}, the form in which the benchmark is distributed for MTEB \cite{mteb}, which
+holds 7,961 questions and 44,453 tools in 35 subsets. Tool categories (web, code, customized) come from
+\texttt{mangopy/ToolRet-Tools} at \texttt{e06c38c}, and instructions from \texttt{mangopy/ToolRet-Queries} at
+\texttt{b8c76ad}; the instructions are identical to the instruction column of the MTEB release for all 7,961 questions.
+
+\paragraph{A note on the release.} The ToolRet paper prints 7,615 questions and 43,215 tools. The data files of the
+public release were uploaded in February 2025 and have not changed since, and the released code loads them without a
+filter. We could not identify a subset that matches the printed counts. Section~\ref{sec:sensitivity} reports how our
+scores move when the source datasets that best explain the gap in questions are removed. Comparisons with scores from
+the ToolRet paper are therefore with reported scores, and are not a confirmed like-for-like measurement.
+
+\paragraph{Query form.} \emph{Question alone} gives a system only the user's question. \emph{With instruction} also
+gives it the benchmark's instruction for that question. The ToolRet paper states that each instruction was produced
+with ``a target-aware strategy'' in which a language model was shown the target tools \cite{toolret}. A
+with-instruction score therefore reflects more information than a user would supply, and the two forms should not be
+compared with each other. Appendix~\ref{sec:instruction} reports a small test of whether the gain carries to
+questions without that advantage.
+
+\paragraph{Search pool.} \emph{All tools}: every question is searched over all 44,453 tools. \emph{Per category}: each
+question is searched over the tools of its category (37,292 web, 3,794 code, 3,367 customized). \emph{Per source
+dataset}: each question is searched over the tools of the dataset it came from (11 to 16,072 tools, median 95), which we take to be the setting of Tables~10 and~11 of the ToolRet
+paper. The paper describes it as ``the toolset of each individual dataset'' and does not list the pools; ours are all
+tools whose identifier carries the subset's source prefix.
+
+\paragraph{Metric and averaging.} We report \ndcg{} \cite{ndcg} on a 0 to 100 scale, with gain equal to the relevance label and
+the ideal ranking taken from the labels. The headline average follows the ToolRet paper: the mean \ndcg{} of each
+subset, averaged within each of the three categories, then averaged over the three categories. Because other work
+averages differently, we also report the plain mean over the 35 subsets, the category mean weighted by question count
+within each category, and the mean over all questions pooled.
+
+\section{Pipeline}
+\label{sec:pipeline}
+
+The pipeline has four stages, with no component trained by us in Section~\ref{sec:zeroshot}.
+
+\begin{enumerate}\sloppy
+\item \textbf{Dense retrieval.} \texttt{nvidia/Nemotron-3.5-Embed-1B-BF16} at \texttt{e24ca1e} \cite{nvembedcard}, with
+the model's own query and passage prefixes, inputs cut at 512 tokens, exact cosine search, top 100.
+\item \textbf{Lexical retrieval.} BM25 \cite{bm25} with the \texttt{bm25s} implementation \cite{bm25s}, over the same
+tool text, top 100.
+\item \textbf{Fusion.} Reciprocal rank fusion \cite{rrf} with $k=60$ over the two lists.
+\item \textbf{Reranking.} \texttt{nvidia/llama-nemotron-rerank-vl-1b-v2} \cite{nvrerankcard} at \texttt{b8a9987}, text input only, each
+question and tool pair cut at 1,024 tokens (about 2\% of pairs are cut). It reorders the fused top 60.
+\end{enumerate}
+
+With instructions, every stage reads the instruction, a space, and then the question. For the with-instruction runs
+and the per-source-dataset runs the method, including the reranking depth, was committed to version control before
+any score was computed. With instructions we also reranked the fused top 100, a depth fixed in advance; it gives
+55.26 over all tools against 55.33 at depth 60, and we report both rather than choose.
+
+\section{Results with models as released}
+\label{sec:zeroshot}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Query & Search pool & BM25 & Dense & Fused & Fused + reranker \\
+\midrule
+Question alone & All tools & 23.13 & 34.06 & 30.66 & \textbf{41.96} \\
+Question alone & Per category & 29.48 & 40.58 & 38.42 & \textbf{47.52} \\
+Question alone & Per source dataset & 48.50 & 61.71 & 57.70 & \textbf{66.53} \\
+With instruction & All tools & 36.67 & 52.46 & 46.94 & \textbf{55.33} \\
+With instruction & Per category & 43.53 & 57.74 & 53.39 & \textbf{61.13} \\
+With instruction & Per source dataset & 60.45 & 74.08 & 70.15 & \textbf{75.95} \\
+\bottomrule
+\end{tabular}
+\caption{\ndcg{} by stage, models as released, on all 7,961 questions. Three-category mean as in the ToolRet paper.}
+\label{tab:stages}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Query & Search pool & Category mean & 35-subset mean & Weighted & Pooled \\
+\midrule
+Question alone & All tools & 41.96 & 42.75 & 43.77 & 47.58 \\
+Question alone & Per category & 47.52 & 47.00 & 50.35 & 51.19 \\
+Question alone & Per source dataset & 66.53 & 68.29 & 61.11 & 64.32 \\
+With instruction & All tools & 55.33 & 53.65 & 56.17 & 57.73 \\
+With instruction & Per category & 61.13 & 58.48 & 61.49 & 60.81 \\
+With instruction & Per source dataset & 75.95 & 76.48 & 70.30 & 72.16 \\
+\bottomrule
+\end{tabular}
+\caption{The full pipeline under four ways of averaging. ``Weighted'' is the category mean with subsets weighted by
+question count inside each category; ``pooled'' is the mean over all questions.}
+\label{tab:averages}
+\end{table}
+
+Table~\ref{tab:stages} and Figure~\ref{fig:stages} give each stage, and Table~\ref{tab:averages} gives the full
+pipeline under four averages. A 95\% bootstrap interval over test questions (resampled inside each subset; method in
+Section~\ref{sec:trained}) is 1.1 to 1.4 points either side of each of the six headline scores; the intervals are in
+Table~\ref{tab:headline-ci}. Three observations follow from Table~\ref{tab:stages}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/fig_stages.pdf}
+\caption{\ndcg{} by stage with models as released, all 7,961 questions (the values of Table~\ref{tab:stages}).
+The fused list scores below the dense list in every setting; the reranker then lifts it above both.}
+\label{fig:stages}
+\end{figure}
+
+\paragraph{Fusion alone lowers the score.} On this benchmark BM25 is much weaker than the dense retriever, and fusing
+the two in equal shares scores below the dense list in every setting. Fusion earns its place by widening the set of
+candidates the reranker reads.
+
+\paragraph{The reranker's contribution depends on the query form.} With the question alone over all tools, the
+reranker adds 7.9 points over the dense list. With the instruction, the dense retriever does most of the work (34.06
+to 52.46) and the reranker adds 2.9.
+
+\paragraph{There is headroom in the ordering.} Over all tools, a perfect ordering of the fused candidates would score
+61.2 with the question alone (top 60) and 83.3 with the instruction (top 100): about 19 and 28 points above what the
+reranker reaches, against the 7.9 and 2.9 points the reranker adds over the dense list.
+
+\subsection{What has been reported}
+\label{sec:reported}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}p{2.9cm}p{2.9cm}rp{6.0cm}c@{}}
+\toprule
+Query & Search pool & Ours & Highest reported score found & Trained \\
+\midrule
+Question alone & All tools & 41.96 & 35.51, bge-reranker-v2-gemma, \cite{toolret} Table~4 & no \\
+Question alone & Per category & 47.52 & 42.36, bge-reranker-v2-gemma, \cite{toolret} Table~13 & no \\
+Question alone & Per source dataset & 66.53 & 62.05, bge-reranker-v2-gemma, \cite{toolret} Table~11 & no \\
+With instruction & All tools & 55.33 & 59.90, \cite{magicselector} Table~1 & yes \\
+ & & & 57.01, Tool-DE models as run by \cite{magicselector}, Table~5 & yes \\
+ & & & 51.39, E5-Mistral with Qwen3-Reranker-8B, \cite{magicselector} Table~1 & no \\
+With instruction & Per category & 61.13 & 54.76, bge-reranker-v2-gemma, \cite{toolret} Table~12 & no \\
+With instruction & Per source dataset & 75.95 & 74.14, bge-reranker-v2-gemma, \cite{toolret} Table~10 & no \\
+\bottomrule
+\end{tabular}
+\caption{Our scores beside the highest score we found reported for each setting, category mean. ``Trained'' marks systems trained on ToolRet data. On 12 November 2026
+we read the ToolRet paper and its authors' leaderboard, the papers citing it that were available as HTML on arXiv,
+the model pages on Hugging Face that mention ToolRet, and the MTEB results repository.}
+\label{tab:reported}
+\end{table}
+
+Table~\ref{tab:reported} sets our scores beside the highest we found reported. Several cautions apply.
+
+\begin{itemize}
+\item \textbf{The search was not exhaustive.} It covered the 71 citing papers listed by Semantic Scholar that have an
+HTML version on arXiv. About ten citing papers without one, Google Scholar and OpenReview were not opened. A higher
+score may exist.
+\item \textbf{Settings are not always stated.} The Tool-DE paper \cite{toolde} does not say whether it uses
+instructions. Its baseline rows match the with-instruction table of the ToolRet paper, and its released example scripts enable
+instructions (in the repository as it stands today), so we place its figures there; its own reported ToolRet figure for its models trained without document
+expansion is 51.21 (its Table~3).
+\item \textbf{Averaging differs.} With instructions over all tools, the CallBus embedder with a reranker reports
+59.36 averaged over all questions pooled \cite{callbus}; ours on that average is 57.73. On the category mean the same
+embedder alone reports 54.36.
+\item \textbf{One caption in the ToolRet paper is ambiguous.} The caption of its Table~13 says ``w/ inst.'' while the
+text describes it as the query-only per-category run. Its BM25 figure (28.52) is close to our query-only
+per-category BM25 (29.48), so we read it as query-only. The next highest per-category figure we found for the question alone is 46.53,
+from a trained retriever with model-written hypothetical tools on a filtered test set \cite{tooldreamer}.
+\item \textbf{Training data of the models we use.} The makers of the two models do not list all of their training
+data. We cannot rule out that they saw data like the benchmark's. We trained nothing in this section.
+\end{itemize}
+
+With those cautions, the released-weights pipeline is above every reported score we found in five of the six
+settings. With instructions over all tools it is above every score we found from a system not trained on ToolRet data,
+and below systems that were.
+
+\subsection{Sensitivity to the data release}
+\label{sec:sensitivity}
+
+To see whether the mismatch between the printed and released counts could change these comparisons, we rescored from
+the raw candidate lists after removing whole source datasets: ToolLens (which accounts exactly for the web-category
+difference in questions), and then either AppBench or GPT4Tools (which each account for the customized-category
+difference in questions). These removals leave 892 tools of the gap unexplained. Across the three variants the four
+all-tools and per-category headline scores move by between $-1.2$ and $+0.6$ points (41.96 to between 40.79 and 42.41;
+47.52 to between 46.71 and 47.95; 55.33 to between 54.92 and 55.88; 61.13 to between 60.84 and 61.71). No all-tools or per-category comparison in Table~\ref{tab:reported} changes order; the two per-source-dataset
+settings were not rescored this way. Removed tools were dropped from candidate lists without rescoring
+replacements, so some lists are shorter than 60.
+
+\section{Test questions in the released training set}
+\label{sec:overlap}
+
+ToolRet's authors released a training set, \texttt{mangopy/ToolRet-Training-20w} (208,826 rows at revision
+\texttt{fdf5a31}), built from the training portions of three of the benchmark's source datasets: ToolBench \cite{toolllm}, ToolACE
+\cite{toolace} and APIGen \cite{apigen}. We compared its questions with the 7,961 test questions after lower-casing and replacing every run of
+characters other than letters and digits with a space.
+
+\begin{itemize}
+\item \textbf{768 test questions (9.6\%) appear word for word in the training set}: 744 of the 1,100 from ToolBench,
+22 of 1,000 from APIGen and 2 of 1,000 from ToolACE. No question from the other 32 subsets does. Two independent
+implementations on separate downloads gave the same counts.
+\item With two further rules fixed in advance (word-set Jaccard similarity of at least 0.60, or cosine similarity of
+at least 0.92 between the released embedder's vectors of the two questions), \textbf{1,402 test questions have an
+exact or near copy in the training set}: 1,393 in the three source datasets and 9 elsewhere
+(Figure~\ref{fig:overlap}). The near copies are mostly in APIGen (565 beyond its 22 exact copies), so a count of
+exact strings alone would have missed almost all of that subset's overlap.
+\item Independently of the questions, 23,649 of the 37,292 web-category tools (63\%) appear among the training set's
+positive examples when matched on name and description, and 24,913 (67\%) when matched on name alone.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/fig_overlap.pdf}
+\caption{Test questions with a copy in the released training set, by source dataset: an exact copy after
+normalisation, or a near copy only (word-set Jaccard similarity of at least 0.60, or embedding cosine of at least
+0.92).}
+\label{fig:overlap}
+\end{figure}
+
+We state what is in the released files. Of the trained systems in Table~\ref{tab:reported}, the CallBus model card
+states that training pairs whose request exactly equals a ToolRet question were dropped (776) \cite{callbus}; that
+removes exact copies but not near copies. MagicSelector \cite{magicselector} and Tool-DE \cite{toolde} do not say
+whether overlapping questions were removed. All three report a single blended ToolRet figure, without separate
+figures for seen and unseen source datasets. For the study below we remove all 1,402 matched test
+questions and the 7,948 training rows that matched them, leaving a \emph{de-duplicated test set} of 6,559 questions.
+
+\section{Fine-tuning on the benchmark's training data}
+\label{sec:trained}
+
+\paragraph{Design.} The method, data, negatives, hyperparameters and reporting slices were committed to version
+control before any training step ran. The final list of removed questions was committed before training started.
+We report on fixed slices of the de-duplicated test set:
+\begin{itemize}
+\item \textbf{Out of domain}: the 32 subsets not drawn on by the training set (4,852 questions). Only 2 of these
+questions have a labelled tool that appears among the training positives.
+\item \textbf{In domain}: ToolBench, ToolACE and APIGen (1,707 questions).
+\end{itemize}
+Scores for the released models are recomputed on the same slices, so each pair of figures is on the same questions.
+There is no single blended figure.
+
+\paragraph{Uncertainty.} For every difference in the full pipeline between a fine-tuned system and the released
+one, on the out-of-domain and in-domain slices, we give a 95\% interval from a paired bootstrap: 10,000 resamples of the test questions, drawn with replacement inside each subset so
+that the averaging of Section~\ref{sec:setup} is kept, the same resampled questions being used for both systems, and
+the 2.5th and 97.5th percentiles taken. The seed was fixed. All intervals are in Appendix~\ref{sec:intervals}. They
+cover the sampling of test questions only. They do not cover what a second fine-tuning run with another seed would
+give, and they treat the 35 subsets as fixed. The intervals were computed after the scores were known; the slices and
+the statistic were fixed before. Figures given without an interval (the embedder alone, the second slice below, the
+full test set, and comparisons between two fine-tuned systems) are point estimates.
+
+\paragraph{Embedder.} We train a low-rank adapter \cite{lora} (rank 32, $\alpha=64$) on the language-model layers of
+the embedder for one epoch over 49,000 de-duplicated training questions (383 steps at an effective batch of 128), with
+an InfoNCE loss \cite{cpc} at temperature 0.02, in-batch negatives and up to three hard negatives per question mined with the
+released embedder from the training tools only. The last checkpoint is used; 1,000 further questions served only to
+monitor the loss. After filtering, 10,010 of the 50,000 sampled questions had fewer than three hard negatives.
+
+\begin{table}[ht]
+\centering
+\small
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+ & & \multicolumn{2}{c}{Embedder alone} & \multicolumn{4}{c}{Full pipeline, by which model is fine-tuned} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-8}
+Query & Search pool & Released & Trained & Neither & Embedder & Reranker & Both \\
+\midrule
+Question alone & All tools & 32.80 & 30.84 & 40.64 & 39.00 & 41.79 & 40.21 \\
+Question alone & Per category & 39.33 & 38.90 & 46.21 & 45.19 & 47.36 & 46.31 \\
+Question alone & Per source dataset & 61.38 & 63.74 & 66.03 & 66.07 & 66.84 & 66.92 \\
+With instruction & All tools & 51.37 & 49.97 & 54.14 & 54.03 & 57.06 & 56.72 \\
+With instruction & Per category & 56.77 & 58.13 & 60.04 & 59.47 & 62.44 & 61.81 \\
+With instruction & Per source dataset & 73.82 & 76.63 & 75.63 & 75.68 & 77.48 & 77.54 \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Out of domain} (32 subsets, 4,852 de-duplicated questions). \ndcg{}, category mean. ``Neither'' is the pipeline of Section~\ref{sec:pipeline} with both models as released.}
+\label{tab:ood}
+\end{table}
+
+\paragraph{Results with the embedder fine-tuned.} Table~\ref{tab:ood} gives the out-of-domain slice. With only the
+embedder fine-tuned, the full pipeline is unchanged or lower in all
+six settings: the change ranges from $-1.6$ to $+0.04$ points. The interval is below zero in three settings (question
+alone over all tools and per category; with instruction per category) and includes zero in the other three. It is
+above zero in none. The embedder alone improves in three of the four
+narrowed-pool settings (by 1.4 to 2.8 points), moves by $-0.4$ in the fourth, and gets worse over all tools (by 1.4 and
+2.0).
+
+In domain the picture reverses (Table~\ref{tab:id}). Across the six settings the embedder alone gains 8.1 to 16.2
+points and the full pipeline 0.9 to 2.5; every one of the pipeline's six intervals is above zero.
+
+\begin{table}[ht]
+\centering
+\small
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+ & & \multicolumn{2}{c}{Embedder alone} & \multicolumn{4}{c}{Full pipeline, by which model is fine-tuned} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-8}
+Query & Search pool & Released & Trained & Neither & Embedder & Reranker & Both \\
+\midrule
+Question alone & All tools & 49.93 & 59.84 & 59.29 & 61.80 & 65.59 & 67.50 \\
+Question alone & Per category & 50.80 & 60.30 & 60.02 & 62.37 & 66.56 & 68.26 \\
+Question alone & Per source dataset & 66.53 & 74.80 & 75.54 & 76.82 & 77.26 & 78.58 \\
+With instruction & All tools & 60.17 & 76.32 & 66.20 & 68.71 & 74.89 & 77.62 \\
+With instruction & Per category & 61.11 & 76.87 & 66.77 & 69.20 & 75.64 & 78.18 \\
+With instruction & Per source dataset & 75.09 & 83.15 & 79.92 & 80.79 & 82.85 & 83.88 \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{In domain} (ToolBench, ToolACE and APIGen; 1,707 de-duplicated questions, all in the web category). \ndcg{}, mean over the three subsets. Columns as in Table~\ref{tab:ood}.}
+\label{tab:id}
+\end{table}
+
+A second slice, defined by tools and not by source dataset, gives the same reading as the out-of-domain one. On the
+5,507 de-duplicated questions none of whose labelled tools appears among the training positives, the full pipeline changes by between $-1.3$ and $+0.1$ points
+across the six settings.
+
+Two readings follow, both limited to this run.
+\begin{itemize}
+\item Fine-tuning the embedder on ToolRet's training set taught it the three source datasets the set is drawn from.
+It did not improve the pipeline on the other 32.
+\item Where the fine-tuned embedder gains, the released reranker absorbs most of the gain: in domain the embedder
+alone moves by 8 to 16 points and the pipeline by 0.9 to 2.5.
+\end{itemize}
+
+\paragraph{Reranker.} Separately, we train a low-rank adapter (rank 32, $\alpha=64$, dropout 0.1) on the linear
+layers of the reranker's language model, with its score head trained in full. The rank, $\alpha$, dropout, single
+epoch and number of training pairs follow Tool-DE's reranker \cite{toolde}; the objective differs, since ours is a
+listwise softmax cross-entropy over groups of one labelled tool and seven hard negatives. The data are the first 25,000
+questions of the embedder's training order (200,000 pairs). The negatives are drawn from ranks 1 to 30 of the
+\emph{released} embedder over the training tools, so that this model does not depend on the fine-tuned embedder.
+Training is 1,563 steps at 16 groups per step with AdamW \cite{adamw} at a learning rate of $10^{-4}$; the last checkpoint is used.
+The recipe was committed together with the embedder's, before any fine-tuned score of either model existed.
+At evaluation the candidate lists are the ones already produced, so within each pair of columns only the reranker
+differs.
+
+The adapter is merged into a copy of the released checkpoint. Of that file's 601 tensors, 113 differ from the release:
+the 112 adapted layers and the score head. As a control, the released weights written through the same merge path
+give identical scores on 300 question--tool pairs.
+
+\paragraph{Results with the reranker fine-tuned.} Out of domain, the pipeline with the fine-tuned reranker is above
+the released pipeline in all six settings, by 0.8 to 2.9 points (Table~\ref{tab:ood}), and every one of the six
+intervals is above zero; the gain is largest with an instruction over all tools ($+2.9$, interval $+2.0$ to $+3.8$)
+and smallest with the question alone inside a source dataset ($+0.8$, interval $+0.2$ to $+1.4$). In domain it gains
+1.7 to 8.9 points (Table~\ref{tab:id}), again with every interval above zero. On the second slice, of
+questions none of whose labelled tools appears among the training positives, it gains 0.8 to 3.0 points.
+
+By point estimate, fine-tuning both models is the best configuration in domain in every setting, 1.0 to 2.7 points
+above the fine-tuned reranker alone. Out of domain it is not: against the fine-tuned reranker with the released embedder, adding the
+fine-tuned embedder changes the pipeline by between $-1.6$ and $+0.1$ points, which is the embedder's own
+out-of-domain effect again. Against the released pipeline, fine-tuning both is above zero in four settings; with the
+question alone over all tools and per category its interval includes zero.
+
+Three readings follow, with the same limits.
+\begin{itemize}
+\item Unlike the embedder's, the fine-tuned reranker's gain carries to source datasets it was not trained on.
+\item By point estimate, that gain is larger in every setting on the three source datasets the training set is
+drawn from than on the other 32, by a factor of 1.6 to 5.7; in the two per-source-dataset settings the two intervals
+overlap. A single figure over the whole benchmark would mix the two.
+\item On questions from unseen sources, in the four all-tools and per-category settings the best pipeline we
+measured, by point estimate, pairs the released embedder with the fine-tuned reranker; within a source dataset, fine-tuning both is
+within 0.1 points of it.
+\end{itemize}
+
+\paragraph{The full test set, for reference.} Table~\ref{tab:full} gives the same four systems on all 7,961
+questions with nothing removed. The fine-tuned models never saw the 7,948 training rows that matched a test
+question. With an instruction over all tools the pipeline with the fine-tuned reranker scores 58.60, against 55.33 as
+released; the scores reported in that setting on the same average by systems trained on ToolRet's data are 59.90
+and 57.01 (Table~\ref{tab:reported}; CallBus reports on a different average, Section~\ref{sec:reported}). These are not like for like: our models were trained after the overlapping rows were
+removed, and the others do not all state whether they removed them.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{llrrrr}
+\toprule
+ & & \multicolumn{4}{c}{Full pipeline, by which model is fine-tuned} \\
+\cmidrule(lr){3-6}
+Query & Search pool & Neither & Embedder & Reranker & Both \\
+\midrule
+Question alone & All tools & 41.96 & 40.62 & 43.39 & 42.11 \\
+Question alone & Per category & 47.52 & 46.77 & 48.91 & 48.14 \\
+Question alone & Per source dataset & 66.53 & 66.62 & 67.39 & 67.51 \\
+With instruction & All tools & 55.33 & 55.36 & 58.60 & 58.41 \\
+With instruction & Per category & 61.13 & 60.72 & 63.85 & 63.41 \\
+With instruction & Per source dataset & 75.95 & 76.02 & 77.89 & 77.99 \\
+\bottomrule
+\end{tabular}
+\caption{All 7,961 test questions, nothing removed. \ndcg{}, category mean. The fine-tuned models were trained with
+the matched rows removed.}
+\label{tab:full}
+\end{table}
+
+\paragraph{A bound on what the overlap could add to our scores.} To see how much the overlapping questions could
+matter to a figure of this kind, we set every one of the 1,402 matched test questions to a perfect score for the
+pipeline with the fine-tuned reranker and recomputed the full-set category mean. It rises by 0.3 to 0.7 points across
+the six settings (58.60 to 59.13 with an instruction over all tools). The matched questions sit in three subsets of
+one category, and the category mean dilutes them. This is a bound on our own scores under this averaging. It says
+nothing about any other system or any other way of averaging.
+
+\paragraph{Limits of this study.} It is one adapter for each model, one recipe and one random seed each. The
+embedder saw 49,000 questions, about a fifth of which were short of hard negatives, and the reranker 25,000. A
+different recipe may carry further, or less far. The intervals we report cover the sampling of test questions, not the
+variation between training runs. Our in-domain figures are computed
+after removing overlapping questions and are therefore not comparable with in-domain figures computed without that
+step.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Used exactly as released, two open-weight models in a standard four-stage pipeline score above every ToolRet figure
+we found reported in five of six settings. The benchmark's released training set holds 768 of its test questions word
+for word, and 1,402 with an exact or near copy. With those removed, fine-tuning on that set helps the two models in
+different places. Fine-tuning the embedder lifts the full pipeline only on the three source datasets the set is drawn from. The reranker's gain reaches the other 32 in all six settings, and is by point estimate 1.6 to 5.7
+times larger on the three. We therefore suggest that work reporting ToolRet scores after training on its data state whether
+overlapping questions were removed, and report seen and unseen source datasets separately. These findings rest on one
+pipeline and one training run for each model; the released candidate lists and scripts let others check and extend
+them.
+
+\section{Limitations}
+\label{sec:limits}
+
+\begin{itemize}
+\item The comparison scores are reported by others, on a release whose counts differ from those printed in the
+benchmark paper, under averaging and settings that are sometimes unstated.
+\item Our survey of reported scores was not exhaustive.
+\item The training data of the two released models is not fully disclosed.
+\item The with-instruction settings use instructions written with knowledge of the answers.
+\item The fine-tuning study is a single run of a single recipe for each model; its intervals cover test-question
+sampling only.
+\item ToolRet is a benchmark of 35 research datasets. These scores are not a measure of search quality on the
+questions people and agents put to a live system.
+\end{itemize}
+
+\section{Reproducibility}
+\label{sec:repro}
+
+For every question in every run we release the candidates returned by each stage, the reranker's raw score for every
+pair it read, the run logs and the scripts, at \url{https://github.com/Savirinc/toolret-open-weights}. A single script
+downloads the benchmark's answer key at the pinned revision and recomputes every figure in Tables~\ref{tab:stages}
+and~\ref{tab:averages} on a laptop, without a GPU or a model, and a second script does the same for
+Tables~\ref{tab:ood} and~\ref{tab:id} from the fine-tuned models' candidate lists and scores. Two further scripts
+compute the bootstrap intervals of Appendix~\ref{sec:intervals} and draw the figures. The benchmark's questions, tool texts and labels are not
+redistributed, because their datasets state no licence. We do not claim that reading them from Hugging Face settles
+what may be done with them; that is unresolved.
+
+\section*{Acknowledgements and disclosures}
+
+We thank the authors of ToolRet for building the benchmark and releasing its data and code, and NVIDIA for releasing
+the two models as open weights.
+
+{\raggedright \textbf{Licences. Built with Llama.} The embedder, \texttt{nvidia/Nemotron-3.5-Embed-1B-BF16}, is released under the
+OpenMDW-1.1 licence. The reranker, \texttt{nvidia/llama-nemotron-rerank-vl-1b-v2}, is released under the NVIDIA
+Open Model License and the Llama 3.2 Community License. The fine-tuned models in Section~\ref{sec:trained} were made
+for measurement only and are not distributed or served. Two of the three sources of the ToolRet training set (APIGen
+and ToolBench) are released for research use. They were used here only to train models for the measurements
+reported.\par}
+
+\textbf{Use of AI tools.} The experiments in this paper were planned, run and checked with the assistance of AI
+coding agents (Anthropic's Claude), and the text was drafted with the same assistance. The author directed the work,
+reviewed it and takes full responsibility for its content.
+
+
+\begin{thebibliography}{99}
+
+\bibitem{toolret} Zhengliang Shi, Yuhan Wang, Lingyong Yan, Pengjie Ren, Shuaiqiang Wang, Dawei Yin and Zhaochun Ren.
+\newblock Retrieval Models Aren't Tool-Savvy: Benchmarking Tool Retrieval for Large Language Models.
+\newblock arXiv:2503.01763, 2025.
+
+\bibitem{toolde} Xuan Lu, Haohang Huang, Rui Meng, Yaohui Jin, Wenjun Zeng and Xiaoyu Shen.
+\newblock Tools are under-documented: Simple Document Expansion Boosts Tool Retrieval.
+\newblock arXiv:2510.22670, 2025.
+
+\bibitem{magicselector} HONOR Agentic Search Team, Zhengzong Chen, Lei Tang, Lijun Liu, et al.
+\newblock MagicSelector: Joint Optimization for Agent Tool Selection via Counterfactual Decomposition and Progressive
+Reranking.
+\newblock arXiv:2607.17751, 2026.
+
+\bibitem{callbus} CallBus embedding model card, \texttt{yasinyaman/callbus-emb-8b}, Hugging Face, revision
+\texttt{05ad3da}; and issue 19 of \texttt{mangopy/tool-retrieval-benchmark} on GitHub, October 2026.
+
+\bibitem{tooldreamer} Saptarshi Sengupta, Zhengyu Zhou, Jun Araki, Xingbo Wang, Bingqing Wang, Suhang Wang and Zhe
+Feng.
+\newblock ToolDreamer: Instilling LLM Reasoning Into Tool Retrievers.
+\newblock arXiv:2510.19791, 2025.
+
+\bibitem{mteb} Niklas Muennighoff, Nouamane Tazi, Lo\"{i}c Magne and Nils Reimers.
+\newblock MTEB: Massive Text Embedding Benchmark.
+\newblock arXiv:2210.07316, 2022.
+
+\bibitem{bm25} Stephen Robertson and Hugo Zaragoza.
+\newblock The Probabilistic Relevance Framework: BM25 and Beyond.
+\newblock \emph{Foundations and Trends in Information Retrieval}, 3(4), 2009.
+
+\bibitem{bm25s} Xing Han L\`{u}.
+\newblock BM25S: Orders of magnitude faster lexical search via eager sparse scoring.
+\newblock arXiv:2407.03618, 2024.
+
+\bibitem{rrf} Gordon V. Cormack, Charles L. A. Clarke and Stefan B\"{u}ttcher.
+\newblock Reciprocal rank fusion outperforms Condorcet and individual rank learning methods.
+\newblock In \emph{Proceedings of SIGIR}, 2009.
+
+\bibitem{lora} Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang and Weizhu
+Chen.
+\newblock LoRA: Low-Rank Adaptation of Large Language Models.
+\newblock arXiv:2106.09685, 2021.
+
+\bibitem{qin2023tool} Yujia Qin, Shengding Hu, Yankai Lin, et al.
+\newblock Tool Learning with Foundation Models.
+\newblock arXiv:2304.08354, 2023.
+
+\bibitem{qu2024survey} Changle Qu, Sunhao Dai, Xiaochi Wei, et al.
+\newblock Tool Learning with Large Language Models: A Survey.
+\newblock arXiv:2405.17935, 2024.
+
+\bibitem{ragmcp} Tiantian Gan and Qiyao Sun.
+\newblock RAG-MCP: Mitigating Prompt Bloat in LLM Tool Selection via Retrieval-Augmented Generation.
+\newblock arXiv:2505.03275, 2025.
+
+\bibitem{toolllm} Yujia Qin, Shihao Liang, Yining Ye, et al.
+\newblock ToolLLM: Facilitating Large Language Models to Master 16000+ Real-world APIs.
+\newblock arXiv:2307.16789, 2023.
+
+\bibitem{toolace} Weiwen Liu, Xu Huang, Xingshan Zeng, et al.
+\newblock ToolACE: Winning the Points of LLM Function Calling.
+\newblock arXiv:2409.00920, 2024.
+
+\bibitem{apigen} Zuxin Liu, Thai Hoang, Jianguo Zhang, et al.
+\newblock APIGen: Automated Pipeline for Generating Verifiable and Diverse Function-Calling Datasets.
+\newblock arXiv:2406.18518, 2024.
+
+\bibitem{gorilla} Shishir G. Patil, Tianjun Zhang, Xin Wang and Joseph E. Gonzalez.
+\newblock Gorilla: Large Language Model Connected with Massive APIs.
+\newblock arXiv:2305.15334, 2023.
+
+\bibitem{colt} Changle Qu, Sunhao Dai, Xiaochi Wei, et al.
+\newblock Towards Completeness-Oriented Tool Retrieval for Large Language Models.
+\newblock In \emph{Proceedings of CIKM}, 2024. arXiv:2405.16089.
+
+\bibitem{reinvoke} Yanfei Chen, Jinsung Yoon, Devendra Singh Sachan, et al.
+\newblock Re-Invoke: Tool Invocation Rewriting for Zero-Shot Tool Retrieval.
+\newblock In \emph{Findings of EMNLP}, 2024. arXiv:2408.01875.
+
+\bibitem{tool2vec} Suhong Moon, Siddharth Jha, Lutfi Eren Erdogan, et al.
+\newblock Efficient and Scalable Estimation of Tool Representations in Vector Space.
+\newblock arXiv:2409.02141, 2024.
+
+\bibitem{toolrerank} Yuanhang Zheng, Peng Li, Wei Liu, Yang Liu, Jian Luan and Bin Wang.
+\newblock ToolRerank: Adaptive and Hierarchy-Aware Reranking for Tool Retrieval.
+\newblock In \emph{Proceedings of LREC-COLING}, 2024. arXiv:2403.06551.
+
+\bibitem{anytool} Yu Du, Fangyun Wei and Hongyang Zhang.
+\newblock AnyTool: Self-Reflective, Hierarchical Agents for Large-Scale API Calls.
+\newblock arXiv:2402.04253, 2024.
+
+\bibitem{craft} Lifan Yuan, Yangyi Chen, Xingyao Wang, Yi R. Fung, Hao Peng and Heng Ji.
+\newblock CRAFT: Customizing LLMs by Creating and Retrieving from Specialized Toolsets.
+\newblock In \emph{Proceedings of ICLR}, 2024. arXiv:2309.17428.
+
+\bibitem{toolkengpt} Shibo Hao, Tianyang Liu, Zhen Wang and Zhiting Hu.
+\newblock ToolkenGPT: Augmenting Frozen Language Models with Massive Tools via Tool Embeddings.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2023. arXiv:2305.11554.
+
+\bibitem{toolgen} Renxi Wang, Xudong Han, Lei Ji, Shu Wang, Timothy Baldwin and Haonan Li.
+\newblock ToolGen: Unified Tool Retrieval and Calling via Generation.
+\newblock In \emph{Proceedings of ICLR}, 2025. arXiv:2410.03439.
+
+\bibitem{dpr} Vladimir Karpukhin, Barlas O\u{g}uz, Sewon Min, et al.
+\newblock Dense Passage Retrieval for Open-Domain Question Answering.
+\newblock In \emph{Proceedings of EMNLP}, 2020. arXiv:2004.04906.
+
+\bibitem{nogueira2019} Rodrigo Nogueira and Kyunghyun Cho.
+\newblock Passage Re-ranking with BERT.
+\newblock arXiv:1901.04085, 2019.
+
+\bibitem{beir} Nandan Thakur, Nils Reimers, Andreas R\"{u}ckl\'{e}, Abhishek Srivastava and Iryna Gurevych.
+\newblock BEIR: A Heterogenous Benchmark for Zero-shot Evaluation of Information Retrieval Models.
+\newblock In \emph{NeurIPS Datasets and Benchmarks Track}, 2021. arXiv:2104.08663.
+
+\bibitem{ren2022} Ruiyang Ren, Yingqi Qu, Jing Liu, et al.
+\newblock A Thorough Examination on Zero-shot Dense Retrieval.
+\newblock arXiv:2204.12755, 2022.
+
+\bibitem{sciavolino2021} Christopher Sciavolino, Zexuan Zhong, Jinhyuk Lee and Danqi Chen.
+\newblock Simple Entity-Centric Questions Challenge Dense Retrievers.
+\newblock In \emph{Proceedings of EMNLP}, 2021. arXiv:2109.08535.
+
+\bibitem{contriever} Gautier Izacard, Mathilde Caron, Lucas Hosseini, et al.
+\newblock Unsupervised Dense Information Retrieval with Contrastive Learning.
+\newblock arXiv:2112.09118, 2021.
+
+\bibitem{chen2022hybrid} Tao Chen, Mingyang Zhang, Jing Lu, Michael Bendersky and Marc Najork.
+\newblock Out-of-Domain Semantics to the Rescue! Zero-Shot Hybrid Retrieval Models.
+\newblock In \emph{Proceedings of ECIR}, 2022. arXiv:2201.10582.
+
+\bibitem{luan2021} Yi Luan, Jacob Eisenstein, Kristina Toutanova and Michael Collins.
+\newblock Sparse, Dense, and Attentional Representations for Text Retrieval.
+\newblock arXiv:2005.00181, 2020.
+
+\bibitem{bruch2022} Sebastian Bruch, Siyu Gai and Amir Ingber.
+\newblock An Analysis of Fusion Functions for Hybrid Retrieval.
+\newblock arXiv:2210.11934, 2022.
+
+\bibitem{ma2021} Xueguang Ma, Kai Sun, Ronak Pradeep and Jimmy Lin.
+\newblock A Replication Study of Dense Passage Retriever.
+\newblock arXiv:2104.05740, 2021.
+
+\bibitem{lewis2021} Patrick Lewis, Pontus Stenetorp and Sebastian Riedel.
+\newblock Question and Answer Test-Train Overlap in Open-Domain Question Answering Datasets.
+\newblock In \emph{Proceedings of EACL}, 2021. arXiv:2008.02637.
+
+\bibitem{elangovan2021} Aparna Elangovan, Jiayuan He and Karin Verspoor.
+\newblock Memorization vs.\ Generalization: Quantifying Data Leakage in NLP Performance Evaluation.
+\newblock In \emph{Proceedings of EACL}, 2021. arXiv:2102.01818.
+
+\bibitem{allamanis2019} Miltiadis Allamanis.
+\newblock The Adverse Effects of Code Duplication in Machine Learning Models of Code.
+\newblock In \emph{Proceedings of Onward!}, 2019. arXiv:1812.06469.
+
+\bibitem{barz2020} Bj\"{o}rn Barz and Joachim Denzler.
+\newblock Do We Train on Test Data? Purging CIFAR of Near-Duplicates.
+\newblock \emph{Journal of Imaging}, 6(6):41, 2020. arXiv:1902.00423.
+
+\bibitem{kapoor2022} Sayash Kapoor and Arvind Narayanan.
+\newblock Leakage and the Reproducibility Crisis in ML-based Science.
+\newblock arXiv:2207.07048, 2022.
+
+\bibitem{yang2023} Shuo Yang, Wei-Lin Chiang, Lianmin Zheng, Joseph E. Gonzalez and Ion Stoica.
+\newblock Rethinking Benchmark and Contamination for Language Models with Rephrased Samples.
+\newblock arXiv:2311.04850, 2023.
+
+\bibitem{tart} Akari Asai, Timo Schick, Patrick Lewis, et al.
+\newblock Task-aware Retrieval with Instructions.
+\newblock In \emph{Findings of ACL}, 2023. arXiv:2211.09260.
+
+\bibitem{instructor} Hongjin Su, Weijia Shi, Jungo Kasai, et al.
+\newblock One Embedder, Any Task: Instruction-Finetuned Text Embeddings.
+\newblock In \emph{Findings of ACL}, 2023. arXiv:2212.09741.
+
+\bibitem{followir} Orion Weller, Benjamin Chang, Sean MacAvaney, et al.
+\newblock FollowIR: Evaluating and Teaching Information Retrieval Models to Follow Instructions.
+\newblock In \emph{Proceedings of NAACL}, 2025. arXiv:2403.15246.
+
+\bibitem{instructir} Hanseok Oh, Hyunji Lee, Seonghyeon Ye, et al.
+\newblock INSTRUCTIR: A Benchmark for Instruction Following of Information Retrieval Models.
+\newblock arXiv:2402.14334, 2024.
+
+\bibitem{promptriever} Orion Weller, Benjamin Van Durme, Dawn Lawrie, Ashwin Paranjape, Yuhao Zhang and Jack Hessel.
+\newblock Promptriever: Instruction-Trained Retrievers Can Be Prompted Like Language Models.
+\newblock arXiv:2409.11136, 2024.
+
+\bibitem{infosearch} Jianqun Zhou, Yuanlei Zheng, Wei Chen, et al.
+\newblock Beyond Content Relevance: Evaluating Instruction Following in Retrieval Models.
+\newblock arXiv:2410.23841, 2024.
+
+\bibitem{mair} Weiwei Sun, Zhengliang Shi, Jiulong Wu, et al.
+\newblock MAIR: A Massive Benchmark for Evaluating Instructed Retrieval.
+\newblock In \emph{Proceedings of EMNLP}, 2024. arXiv:2410.10127.
+
+\bibitem{hyde} Luyu Gao, Xueguang Ma, Jimmy Lin and Jamie Callan.
+\newblock Precise Zero-Shot Dense Retrieval without Relevance Labels.
+\newblock arXiv:2212.10496, 2022.
+
+\bibitem{ndcg} Kalervo J\"{a}rvelin and Jaana Kek\"{a}l\"{a}inen.
+\newblock Cumulated gain-based evaluation of IR techniques.
+\newblock \emph{ACM Transactions on Information Systems}, 20(4):422--446, 2002.
+
+\bibitem{cpc} Aaron van den Oord, Yazhe Li and Oriol Vinyals.
+\newblock Representation Learning with Contrastive Predictive Coding.
+\newblock arXiv:1807.03748, 2018.
+
+\bibitem{adamw} Ilya Loshchilov and Frank Hutter.
+\newblock Decoupled Weight Decay Regularization.
+\newblock In \emph{Proceedings of ICLR}, 2019. arXiv:1711.05101.
+
+\bibitem{nvembedcard} NVIDIA.
+\newblock Model card, \texttt{nvidia/Nemotron-3.5-Embed-1B-BF16}, Hugging Face, revision \texttt{e24ca1e}.
+\newblock Read November 2026.
+
+\bibitem{nvrerankcard} NVIDIA.
+\newblock Model card, \texttt{nvidia/llama-nemotron-rerank-vl-1b-v2}, Hugging Face, revision \texttt{b8a9987}.
+\newblock Read November 2026.
+
+\end{thebibliography}
+
+\appendix
+
+\section{Bootstrap intervals}
+\label{sec:intervals}
+
+Tables~\ref{tab:ci-ood} and~\ref{tab:ci-id} give, for each fine-tuned system, the change in the full pipeline's
+\ndcg{} against the pipeline with both models as released, with its 95\% interval (method in
+Section~\ref{sec:trained}). Differences are computed from unrounded scores and can differ by 0.01 from the difference
+of two printed table values. Table~\ref{tab:headline-ci} gives intervals for the six headline scores.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Query & Search pool & Embedder & Reranker & Both \\
+\midrule
+Question alone & All tools & $-1.64$ [$-2.31$, $-1.01$] & $+1.14$ [$+0.38$, $+1.88$] & $-0.43$ [$-1.30$, $+0.42$] \\
+Question alone & Per category & $-1.02$ [$-1.53$, $-0.47$] & $+1.15$ [$+0.51$, $+1.80$] & $+0.10$ [$-0.61$, $+0.85$] \\
+Question alone & Per source dataset & $+0.04$ [$-0.12$, $+0.20$] & $+0.81$ [$+0.16$, $+1.44$] & $+0.88$ [$+0.23$, $+1.54$] \\
+With instruction & All tools & $-0.11$ [$-0.64$, $+0.40$] & $+2.92$ [$+2.02$, $+3.82$] & $+2.57$ [$+1.61$, $+3.53$] \\
+With instruction & Per category & $-0.57$ [$-1.04$, $-0.10$] & $+2.40$ [$+1.48$, $+3.29$] & $+1.77$ [$+0.79$, $+2.72$] \\
+With instruction & Per source dataset & $+0.04$ [$-0.07$, $+0.18$] & $+1.85$ [$+1.27$, $+2.44$] & $+1.90$ [$+1.31$, $+2.50$] \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Out of domain}: change against neither model fine-tuned, points, with 95\% paired bootstrap interval
+(32 subsets, 4,852 questions; category mean).}
+\label{tab:ci-ood}
+\end{table}
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Query & Search pool & Embedder & Reranker & Both \\
+\midrule
+Question alone & All tools & $+2.51$ [$+1.87$, $+3.19$] & $+6.30$ [$+5.36$, $+7.25$] & $+8.21$ [$+7.12$, $+9.31$] \\
+Question alone & Per category & $+2.34$ [$+1.73$, $+3.00$] & $+6.53$ [$+5.61$, $+7.50$] & $+8.24$ [$+7.17$, $+9.32$] \\
+Question alone & Per source dataset & $+1.28$ [$+0.81$, $+1.82$] & $+1.72$ [$+0.98$, $+2.50$] & $+3.04$ [$+2.16$, $+3.96$] \\
+With instruction & All tools & $+2.51$ [$+1.92$, $+3.14$] & $+8.69$ [$+7.66$, $+9.71$] & $+11.42$ [$+10.23$, $+12.60$] \\
+With instruction & Per category & $+2.43$ [$+1.85$, $+3.04$] & $+8.87$ [$+7.84$, $+9.92$] & $+11.41$ [$+10.21$, $+12.59$] \\
+With instruction & Per source dataset & $+0.87$ [$+0.40$, $+1.37$] & $+2.93$ [$+2.19$, $+3.71$] & $+3.95$ [$+3.08$, $+4.86$] \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{In domain}: change against neither model fine-tuned, points, with 95\% paired bootstrap interval
+(ToolBench, ToolACE and APIGen; 1,707 questions; mean over the three subsets).}
+\label{tab:ci-id}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llrr}
+\toprule
+Query & Search pool & Score & 95\% interval \\
+\midrule
+Question alone & All tools & 41.96 & 40.56 to 43.40 \\
+Question alone & Per category & 47.52 & 46.20 to 48.87 \\
+Question alone & Per source dataset & 66.53 & 65.33 to 67.75 \\
+With instruction & All tools & 55.33 & 53.94 to 56.73 \\
+With instruction & Per category & 61.13 & 59.76 to 62.50 \\
+With instruction & Per source dataset & 75.95 & 74.88 to 77.04 \\
+\bottomrule
+\end{tabular}
+\caption{The released pipeline on all 7,961 questions, category mean, with a 95\% bootstrap interval over test
+questions resampled inside each of the 35 subsets.}
+\label{tab:headline-ci}
+\end{table}
+
+\section{Does the instruction gain carry to real questions?}
+\label{sec:instruction}
+
+On ToolRet the instruction raises the dense retriever's score by about 18 points over all tools (17 per category and
+12 per source dataset). Because the benchmark's
+instructions were written with the target tools in view, we tested whether a fixed task instruction placed before the
+query helps on questions without that advantage. On 152 labelled questions about developer tools and AI
+infrastructure put to a production search index of 71,620 products, with the decision rule fixed in advance, a fixed
+instruction changed \ndcg{}, here on a 0 to 1 scale, by $+0.033$ on the 90 held-out questions (95\% interval
+$-0.010$ to $+0.075$) and by $-0.093$ ($-0.168$ to $-0.012$) on the 37 questions the system had been tuned on. The
+other 25 questions were a development set and are in neither figure. Short questions were hurt most. We did not adopt the
+instruction. This is a small study on one system and is offered as a caution against reading the with-instruction
+settings as a measure of what a deployed retriever gains from instructions.
+
+
+\end{document}

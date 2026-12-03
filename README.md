@@ -1,6 +1,7 @@
 # ToolRet on open weights: scripts and raw results
 
-This repository lets anyone check the ToolRet scores Unfragile reported in November 2026. It holds the scripts
+This repository lets anyone check the ToolRet scores Unfragile reported in November 2026, and the paper revised in
+December 2026 (`paper/`). It holds the scripts
 that produced them, the candidates and reranker scores for every question, and a script that recomputes every
 figure from those files against the benchmark's own answer key. No GPU is needed to check them.
 
@@ -58,12 +59,43 @@ Full pipeline, nDCG@10, question plus instruction over all tools:
 | Out of domain (32 subsets) | 54.14 | 54.03 | 57.06 | 56.72 |
 | In domain (3 subsets) | 66.20 | 68.71 | 74.89 | 77.62 |
 
-Across the six settings, fine-tuning the embedder changes the out-of-domain pipeline by between -1.6 and +0.05
+Across the six settings, fine-tuning the embedder changes the out-of-domain pipeline by between -1.6 and +0.04
 points; fine-tuning the reranker raises it by 0.8 to 2.9 points out of domain and by 1.7 to 8.9 in domain. It is one
 run of one recipe for each model.
 
 The fine-tuned weights are not published or served. Their candidate lists and reranker scores are in
 `raw/trained-embedder-*/`, `raw/trained-reranker-*/` and `raw/trained-both-*/`.
+
+## Confidence intervals and figures
+
+Added 3 December 2026. `intervals/bootstrap.py` computes nDCG@10 for every question with the same functions as
+`rescore_trained.py`, then a 95% interval for each difference between a fine-tuned system and the released pipeline:
+a paired bootstrap of 10,000 resamples of the test questions, drawn inside each subset, seed 20261203. It also checks
+every point value against the tables in `paper/main.tex`. `intervals/make_figures.py` draws the paper's three figures.
+
+```
+pip install numpy datasets matplotlib
+python intervals/bootstrap.py . paper/main.tex intervals/out
+python intervals/make_figures.py intervals/out . intervals/figures
+```
+
+Out of domain (32 subsets, 4,852 questions), change in the full pipeline against neither model fine-tuned, in points:
+
+| Setting | Embedder | Reranker | Both |
+|---|---|---|---|
+| Question alone, all tools | -1.64 [-2.31, -1.01] | +1.14 [+0.38, +1.88] | -0.43 [-1.30, +0.42] |
+| Question alone, per category | -1.02 [-1.53, -0.47] | +1.15 [+0.51, +1.80] | +0.10 [-0.61, +0.85] |
+| Question alone, per source dataset | +0.04 [-0.12, +0.20] | +0.81 [+0.16, +1.44] | +0.88 [+0.23, +1.54] |
+| With instruction, all tools | -0.11 [-0.64, +0.40] | +2.92 [+2.02, +3.82] | +2.57 [+1.61, +3.53] |
+| With instruction, per category | -0.57 [-1.04, -0.10] | +2.40 [+1.48, +3.29] | +1.77 [+0.79, +2.72] |
+| With instruction, per source dataset | +0.04 [-0.07, +0.18] | +1.85 [+1.27, +2.44] | +1.90 [+1.31, +2.50] |
+
+The reranker's interval is above zero in all six settings. The embedder's is above zero in none: it is below zero in
+three and includes zero in three. In domain (3 subsets, 1,707 questions) all 18 intervals are above zero; they are in
+`intervals/bootstrap.json` and in the paper's appendix.
+
+The intervals cover the sampling of test questions only, with the 35 subsets treated as fixed. They do not cover the
+variation between fine-tuning runs: each model was trained once, with one seed.
 
 ## What is here
 
@@ -71,6 +103,8 @@ The fine-tuned weights are not published or served. Their candidate lists and re
 |---|---|
 | `rescore.py` | Recomputes all scores from the raw files and the benchmark's answer key |
 | `rescore_trained.py` | Recomputes the fine-tuning tables on the de-duplicated slices, for all four systems |
+| `intervals/` | The bootstrap script, its output (`bootstrap.json`), the figure script and the three figures |
+| `paper/` | The paper's LaTeX source and figures, as submitted |
 | `slices/` | The test questions removed for having a copy in the training set, and the unseen-tools list. Ids only |
 | `raw/question-alone/`, `raw/with-instruction/`, `raw/per-source-*/` | For each run: the candidates every stage returned for every question (`rr-stage1-*.json.gz`), the reranker's raw score for every pair it read (`rr-scores.npz`), the run log and software versions |
 | `order/` | The question ids and tool ids in the order the runs used. Ids only |
